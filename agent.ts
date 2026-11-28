@@ -1,7 +1,8 @@
 import * as readline from "node:readline/promises";
 import { z } from "zod";
-import { apiTools, tools } from "./tools/index.ts";
-import { askForPermission, needPermission } from "./tools/permissions.ts";
+import { toApiTools, tools, type Tool } from "./tools/index.ts";
+import { askForPermission, type ToolCall } from "./tools/permissions.ts";
+import { runTool } from "./tools/run-tool.ts";
 
 const API_KEY = process.env.OPENROUTER_API_KEY;
 if (!API_KEY) {
@@ -14,7 +15,7 @@ if (!API_KEY) {
 const MODEL = "deepseek/deepseek-v4.1-flash";
 const autoMode = false;
 
-async function callModel(messages: any[]) {
+async function callModel(messages: any[], toolList: Tool[]) {
   const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -23,10 +24,9 @@ async function callModel(messages: any[]) {
     },
     body: JSON.stringify({
       model: MODEL,
-      parallel_tool_calls: false,
       reasoning: { enabled: false },
       messages,
-      tools: apiTools,
+      tools: toApiTools(toolList),
     }),
   });
 
@@ -36,7 +36,8 @@ async function callModel(messages: any[]) {
   return res.json();
 }
 
-async function callModelStream(messages: any[]) {
+// Streams the reply: prints text as it arrives and returns the glued-together message.
+async function callModelStream(messages: any[], toolList: Tool[]) {
   const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -48,6 +49,7 @@ async function callModelStream(messages: any[]) {
       reasoning: { enabled: false },
       messages,
       stream: true,
+      tools: toApiTools(toolList),
     }),
   });
 
@@ -58,6 +60,8 @@ async function callModelStream(messages: any[]) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let content = "";
+  const toolCalls: any[] = [];
 
   while (true) {
     const { done, value } = await reader.read();
@@ -69,81 +73,109 @@ async function callModelStream(messages: any[]) {
     buffer = lines.pop()!;
     for (const line of lines) {
       if (line.trim() === "") continue;
-      console.log(line);
+      if (!line.startsWith("data: ")) continue;
+      const payload = line.slice(6);
+      if (payload === "[DONE]") continue;
+      const delta = JSON.parse(payload).choices[0]?.delta;
+
+      // Text: print each piece as it arrives.
+      if (delta?.content) {
+        process.stdout.write(delta.content);
+        content += delta.content;
+      }
+
+      // Tool calls: id and name come in the first piece, arguments are spread over the rest.
+      for (const piece of delta?.tool_calls ?? []) {
+        if (!toolCalls[piece.index]) {
+          toolCalls[piece.index] = {
+            id: piece.id,
+            type: "function",
+            function: { name: piece.function.name, arguments: "" },
+          };
+        }
+        toolCalls[piece.index].function.arguments +=
+          piece.function.arguments ?? "";
+      }
     }
   }
+
+  if (content) process.stdout.write("\n");
+  if (toolCalls.length === 0) return { role: "assistant", content };
+  return { role: "assistant", content, tool_calls: toolCalls };
 }
+
+// Runs the agent loop on whatever array it is given and pushes every turn into it.
+// label only marks the log lines as [main] or [sub].
+async function runAgent(
+  messages: any[],
+  toolList: Tool[],
+  label: string
+): Promise<string> {
+  const maxSteps = 10;
+  for (let i = 0; i < maxSteps; i++) {
+    // Logged before the call so the streamed text appears under its step.
+    console.log(`[${label}] step ${i + 1}`);
+    const message = await callModelStream(messages, toolList);
+    messages.push(message);
+
+    const toolCalls = message.tool_calls;
+    if (toolCalls?.length) {
+      for (const toolCall of toolCalls) {
+        console.log(
+          `[${label}] tool:`,
+          toolCall.function.name,
+          toolCall.function.arguments
+        );
+        const result = await runTool(toolCall, toolList, autoMode, ask);
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: result,
+        });
+      }
+      continue;
+    }
+
+    return message.content;
+  }
+
+  console.log(`[${label}] stopped after ${maxSteps} steps`);
+  return `stopped after ${maxSteps} steps`;
+}
+
+const delegateSchema = z.object({
+  task: z
+    .string()
+    .describe(
+      "Everything the subagent needs: what to do, which files, and exactly what to report back."
+    ),
+});
+
+// Lives here, not in tools/, because it calls runAgent.
+const delegateTool: Tool = {
+  name: "delegate",
+  description:
+    "Hand a task to a subagent that starts with an empty context. Use it for jobs that need many tool calls (reading many files, trying things) when you only need the conclusion. The subagent sees nothing except task, so include every detail. It returns only its final answer. Do not use it for one or two tool calls.",
+  permission: "allow",
+  schema: delegateSchema,
+  async execute(input: z.infer<typeof delegateSchema>): Promise<string> {
+    // Fresh array and no delegate tool, so a subagent cannot start another one.
+    return runAgent([{ role: "user", content: input.task }], tools, "sub");
+  },
+};
+
+const mainTools: Tool[] = [...tools, delegateTool];
 
 const rl = readline.createInterface({
   input: process.stdin,
   output: process.stdout,
 });
-const messages: any[] = [];
+const ask = (toolCall: ToolCall) => askForPermission(rl, toolCall);
+const mainMessages: any[] = [];
 
 while (true) {
-  const maxSteps = 10;
   const text = await rl.question("you: ");
-  messages.push({ role: "user", content: text });
-
-  let finished = false;
-  for (let i = 0; i < maxSteps; i++) {
-    const data = await callModel(messages);
-    //push to messages irrespective. dont want to tshow ui the tool-call or step? filter it outside.
-    messages.push(data.choices[0].message);
-
-    if (data.choices[0].finish_reason === "tool_calls") {
-      const toolCall = data.choices[0].message.tool_calls[0];
-      console.log("tool:", toolCall.function.name, toolCall.function.arguments);
-
-      const tool = tools.find((tool) => tool.name === toolCall.function.name);
-      if (!tool) {
-        messages.push({
-          role: "tool",
-          tool_call_id: toolCall.id,
-          content: "Failed due to wrong tool name",
-        });
-        continue;
-      }
-
-      let result: string;
-
-      try {
-        const args = JSON.parse(toolCall.function.arguments);
-        const parsed = tool.schema.safeParse(args);
-        if (parsed.success) {
-          let approved = true;
-          if (needPermission(tool, autoMode)) {
-            approved = await askForPermission(rl, toolCall);
-          }
-          if (approved) {
-            result = await tool.execute(parsed.data);
-          } else {
-            result =
-              "User denied this. Do not retry it; ask the user what to do.";
-          }
-        } else {
-          result = `Wrong inputs:\n${z.prettifyError(parsed.error)}`;
-        }
-      } catch (error) {
-        result = `Tool failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`;
-      }
-
-      messages.push({
-        role: "tool",
-        tool_call_id: toolCall.id,
-        content: result,
-      });
-      continue;
-    }
-
-    console.log(data.choices[0].message.content);
-    finished = true;
-    break;
-  }
-
-  if (!finished) {
-    console.log(`stopped after ${maxSteps} steps`);
-  }
+  mainMessages.push({ role: "user", content: text });
+  // The answer already streamed to the screen, so it is not printed again.
+  await runAgent(mainMessages, mainTools, "main");
 }
