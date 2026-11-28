@@ -1,7 +1,7 @@
 import { z } from "zod";
 import path from "node:path";
-import { resolveInPlayground } from "./paths.ts";
-import { mkdir, writeFile } from "node:fs/promises";
+import { resolveInPlayground, seenFiles } from "./paths.ts";
+import { mkdir, writeFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 
 const writeFileSchema = z.object({
@@ -26,9 +26,20 @@ export const writeFileTool = {
     const filePath = resolveInPlayground(input.path);
 
     const existed = existsSync(filePath);
+    if (existed) {
+      const stored = seenFiles.get(filePath);
+      if (stored === undefined) {
+        return `${input.path} already exists. Read it first, then write.`;
+      }
+      const current = (await stat(filePath)).mtimeMs;
+      if (current !== stored) {
+        return `${input.path} changed since you last read it. Read it again.`;
+      }
+    }
     await mkdir(path.dirname(filePath), { recursive: true });
     await writeFile(filePath, input.content, "utf8");
 
+    seenFiles.set(filePath, (await stat(filePath)).mtimeMs);
     const size = `(${input.content.length} characters)`;
     if (existed) return `Replaced ${input.path} ${size}`;
 

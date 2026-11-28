@@ -21,6 +21,7 @@ export const runCommandTool = {
       const { stdout, stderr } = await run(input.command, {
         cwd: PLAYGROUND,
         timeout: 30_000,
+        env: { PATH: process.env.PATH },
       });
       return `exit code: 0\nstdout:\n${stdout}\nstderr:\n${stderr}`;
     } catch (error: any) {

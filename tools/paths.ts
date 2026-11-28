@@ -11,3 +11,5 @@ export function resolveInPlayground(inputPath: string): string {
     `${inputPath} is outside the working folder. Only paths inside it are allowed. Do not retry other outside paths.`
   );
 }
+
+export const seenFiles = new Map<string, number>();
