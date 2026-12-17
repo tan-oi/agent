@@ -4,7 +4,7 @@ import { readFileTool } from "./read-files.ts";
 import { writeFileTool } from "./write-file.ts";
 import { runCommandTool } from "./run-command.ts";
 
-export interface Tool {
+interface Tool {
   name: string;
   description: string;
 
@@ -21,13 +21,11 @@ export const tools: Tool[] = [
 ];
 
 // The same tools in the shape the API expects. execute stays here.
-export function toApiTools(list: Tool[]) {
-  return list.map((tool) => ({
-    type: "function",
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: z.toJSONSchema(tool.schema),
-    },
-  }));
-}
+export const apiTools = tools.map((tool) => ({
+  type: "function",
+  function: {
+    name: tool.name,
+    description: tool.description,
+    parameters: z.toJSONSchema(tool.schema),
+  },
+}));
